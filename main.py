@@ -1,5 +1,6 @@
 
 import os
+import re
 import sqlite3
 import logging
 import discord
@@ -9,8 +10,9 @@ from discord.ext import commands
 from google import genai
 
 # ==========================================
-# KAGURA AI BOT
-# MULTI SERVER / OWNER APPROVAL V2
+# KAGURA AI BOT V3
+# MULTI SERVER / OWNER APPROVAL
+# AUTO REPLY CHANNEL / GEMINI
 # ==========================================
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
@@ -19,12 +21,15 @@ OWNER_USER_ID = os.getenv("OWNER_USER_ID")
 
 GEMINI_MODEL = os.getenv(
     "GEMINI_MODEL",
-    "gemini-2.5-flash"
+    "gemini-3.5-flash-lite"
 )
 
 DATABASE = "kagura_ai.db"
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s"
+)
 
 if not DISCORD_TOKEN:
     raise RuntimeError("DISCORD_TOKEN が設定されていません")
@@ -77,6 +82,7 @@ def is_approved(guild_id):
         "SELECT 1 FROM approved_guilds WHERE guild_id = ?",
         (guild_id,)
     ).fetchone()
+
     return result is not None
 
 
@@ -92,6 +98,7 @@ def approve_guild(guild_id, guild_name):
         "DELETE FROM guild_requests WHERE guild_id = ?",
         (guild_id,)
     )
+
     db.commit()
 
 
@@ -100,6 +107,7 @@ def reject_guild(guild_id):
         "DELETE FROM guild_requests WHERE guild_id = ?",
         (guild_id,)
     )
+
     db.commit()
 
 
@@ -108,14 +116,17 @@ def revoke_guild(guild_id):
         "DELETE FROM approved_guilds WHERE guild_id = ?",
         (guild_id,)
     )
+
     db.execute(
         "DELETE FROM guild_settings WHERE guild_id = ?",
         (guild_id,)
     )
+
     db.execute(
         "DELETE FROM guild_requests WHERE guild_id = ?",
         (guild_id,)
     )
+
     db.commit()
 
 
@@ -146,6 +157,7 @@ def submit_request(guild_id, guild_name, requester_id):
         requester_id = excluded.requester_id,
         requested_at = CURRENT_TIMESTAMP
     """, (guild_id, guild_name, requester_id))
+
     db.commit()
 
 
@@ -154,6 +166,7 @@ def get_channel(guild_id):
         "SELECT channel_id FROM guild_settings WHERE guild_id = ?",
         (guild_id,)
     ).fetchone()
+
     return result[0] if result else None
 
 
@@ -164,6 +177,7 @@ def set_channel(guild_id, channel_id):
     ON CONFLICT(guild_id)
     DO UPDATE SET channel_id = excluded.channel_id
     """, (guild_id, channel_id))
+
     db.commit()
 
 
@@ -172,6 +186,7 @@ def clear_channel(guild_id):
         "DELETE FROM guild_settings WHERE guild_id = ?",
         (guild_id,)
     )
+
     db.commit()
 
 
@@ -194,6 +209,7 @@ def is_owner(interaction):
 
 def is_allowed_channel(guild_id, channel_id):
     allowed = get_channel(guild_id)
+
     return allowed is not None and allowed == channel_id
 
 
@@ -206,7 +222,20 @@ async def ask_gemini(question):
         model=GEMINI_MODEL,
         contents=question
     )
-    return response.text or "回答を生成できませんでした。"
+
+    answer = response.text
+
+    if not answer:
+        return "回答を生成できませんでした。"
+
+    return answer
+
+
+def format_answer(answer):
+    if len(answer) > 1850:
+        answer = answer[:1850] + "\n\n（回答を一部省略しました）"
+
+    return f"**KAGURA AI**\n{answer}"
 
 
 # ==========================================
@@ -216,15 +245,18 @@ async def ask_gemini(question):
 @bot.event
 async def on_ready():
     print("================================")
-    print("KAGURA AI BOT ONLINE")
+    print("KAGURA AI BOT V3 ONLINE")
     print(f"BOT: {bot.user}")
     print(f"SERVER COUNT: {len(bot.guilds)}")
     print(f"APPROVED SERVERS: {len(get_approved_guilds())}")
+    print(f"GEMINI MODEL: {GEMINI_MODEL}")
+    print("AUTO REPLY: ENABLED")
     print("================================")
 
     try:
         synced = await bot.tree.sync()
         print(f"COMMANDS SYNCED: {len(synced)}")
+
     except Exception:
         logging.exception("Command sync failed")
 
@@ -270,6 +302,7 @@ async def ai_apply(interaction: discord.Interaction):
 
     try:
         owner = await bot.fetch_user(OWNER_USER_ID)
+
         await owner.send(
             "**KAGURA AI BOT 利用申請**\n"
             f"サーバー名：{guild.name}\n"
@@ -278,6 +311,7 @@ async def ai_apply(interaction: discord.Interaction):
             f"申請者ID：`{interaction.user.id}`\n\n"
             "承認する場合は `/ai-approve` を使用してください。"
         )
+
     except Exception:
         logging.exception("Owner notification failed")
 
@@ -317,7 +351,7 @@ async def ai_approve(
 
     if guild is None:
         await interaction.response.send_message(
-            "BOTがそのサーバーに参加していないか、サーバーを確認できません。",
+            "BOTがそのサーバーに参加していません。",
             ephemeral=True
         )
         return
@@ -431,12 +465,15 @@ async def ai_approved_list(interaction: discord.Interaction):
 
     if not servers:
         message = "現在、利用許可済みサーバーはありません。"
+
     else:
         lines = [
             f"・{name} (`{guild_id}`)"
             for guild_id, name in servers
         ]
-        message = "**利用許可済みサーバー一覧**\n" + "\n".join(lines)
+
+        message = "**利用許可済みサーバー一覧**\n"
+        message += "\n".join(lines)
 
     await interaction.response.send_message(
         message[:1900],
@@ -465,12 +502,16 @@ async def ai_request_list(interaction: discord.Interaction):
 
     if not requests:
         message = "現在、利用申請はありません。"
+
     else:
         lines = [
-            f"・{name} / ID: `{guild_id}` / 申請者: `{user_id}`"
+            f"・{name} / ID: `{guild_id}` / "
+            f"申請者: `{user_id}`"
             for guild_id, name, user_id in requests
         ]
-        message = "**利用申請一覧**\n" + "\n".join(lines)
+
+        message = "**利用申請一覧**\n"
+        message += "\n".join(lines)
 
     await interaction.response.send_message(
         message[:1900],
@@ -522,15 +563,14 @@ async def ai_command(
     try:
         answer = await ask_gemini(question)
 
-        if len(answer) > 1900:
-            answer = answer[:1900] + "\n\n（回答を一部省略しました）"
-
         await interaction.followup.send(
-            f"**KAGURA AI**\n{answer}"
+            format_answer(answer),
+            allowed_mentions=discord.AllowedMentions.none()
         )
 
     except Exception:
         logging.exception("Gemini error")
+
         await interaction.followup.send(
             "AIの回答中にエラーが発生しました。"
         )
@@ -554,6 +594,10 @@ async def channel_set(
 ):
 
     if interaction.guild is None:
+        await interaction.response.send_message(
+            "サーバー内で使用してください。",
+            ephemeral=True
+        )
         return
 
     if not is_approved(interaction.guild.id):
@@ -566,7 +610,8 @@ async def channel_set(
     set_channel(interaction.guild.id, channel.id)
 
     await interaction.response.send_message(
-        f"AI利用チャンネルを {channel.mention} に設定しました。",
+        f"AI利用チャンネルを {channel.mention} に設定しました。\n"
+        "このチャンネルではメンションなしでもAIが自動返信します。",
         ephemeral=True
     )
 
@@ -583,6 +628,10 @@ async def channel_set(
 async def channel_check(interaction: discord.Interaction):
 
     if interaction.guild is None:
+        await interaction.response.send_message(
+            "サーバー内で使用してください。",
+            ephemeral=True
+        )
         return
 
     if not is_approved(interaction.guild.id):
@@ -596,8 +645,10 @@ async def channel_check(interaction: discord.Interaction):
 
     if channel_id is None:
         message = "AI利用チャンネルは未設定です。"
+
     else:
         channel = interaction.guild.get_channel(channel_id)
+
         message = (
             f"現在のAI利用チャンネル：{channel.mention}"
             if channel else
@@ -622,6 +673,10 @@ async def channel_check(interaction: discord.Interaction):
 async def channel_clear(interaction: discord.Interaction):
 
     if interaction.guild is None:
+        await interaction.response.send_message(
+            "サーバー内で使用してください。",
+            ephemeral=True
+        )
         return
 
     if not is_approved(interaction.guild.id):
@@ -640,51 +695,66 @@ async def channel_clear(interaction: discord.Interaction):
 
 
 # ==========================================
-# MENTION AI
+# AUTO REPLY / MENTION AI
 # ==========================================
 
 @bot.event
 async def on_message(message):
 
-    if message.author.bot or message.guild is None:
+    # BOT・Webhook・DMには反応しない
+    if message.author.bot:
         return
 
-    if bot.user is None or bot.user not in message.mentions:
+    if message.guild is None:
+        return
+
+    if bot.user is None:
         return
 
     guild_id = message.guild.id
 
+    # 利用許可サーバー以外は無視
     if not is_approved(guild_id):
         return
 
+    # 設定されたAI専用チャンネル以外は無視
     if not is_allowed_channel(guild_id, message.channel.id):
         return
 
-    question = message.content.replace(
-        f"<@{bot.user.id}>", ""
-    ).replace(
-        f"<@!{bot.user.id}>", ""
+    # BOTへのメンションを取り除く
+    question = re.sub(
+        rf"<@!?{bot.user.id}>",
+        "",
+        message.content
     ).strip()
 
+    # メンションだけで質問がない場合
     if not question:
-        await message.reply("質問内容を入力してください！")
+        if bot.user in message.mentions:
+            await message.reply(
+                "質問内容を入力してください！",
+                mention_author=False
+            )
         return
 
+    # メンションなしでも通常メッセージを質問として処理
     try:
         async with message.channel.typing():
             answer = await ask_gemini(question)
 
-        if len(answer) > 1900:
-            answer = answer[:1900] + "\n\n（回答を一部省略しました）"
-
         await message.reply(
-            f"**KAGURA AI**\n{answer}",
-            mention_author=False
+            format_answer(answer),
+            mention_author=False,
+            allowed_mentions=discord.AllowedMentions.none()
         )
 
     except Exception:
-        logging.exception("Mention AI error")
-        await message.reply("AIの回答中にエラーが発生しました。")
+        logging.exception("Auto reply / Mention AI error")
+
+        await message.reply(
+            "AIの回答中にエラーが発生しました。",
+            mention_author=False
+        )
 
 
 # ==========================================
@@ -696,17 +766,29 @@ async def on_app_command_error(interaction, error):
 
     if isinstance(error, app_commands.MissingPermissions):
         message = "この操作にはサーバー管理権限が必要です。"
+
     else:
         logging.error(
             "Command error",
             exc_info=(type(error), error, error.__traceback__)
         )
+
         message = "コマンドの実行中にエラーが発生しました。"
 
-    if interaction.response.is_done():
-        await interaction.followup.send(message, ephemeral=True)
-    else:
-        await interaction.response.send_message(message, ephemeral=True)
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(
+                message,
+                ephemeral=True
+            )
+        else:
+            await interaction.response.send_message(
+                message,
+                ephemeral=True
+            )
+
+    except Exception:
+        logging.exception("Could not send command error")
 
 
 # ==========================================
